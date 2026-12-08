@@ -1,0 +1,1396 @@
+================================================================================
+        THE COMPLETE SQL HANDBOOK — BANKING DATA ENGINEER EDITION
+             46 Core Topics + Domain Deep Dive + Interview Bank
+================================================================================
+
+HOW TO USE THIS DOCUMENT
+- Part I–III: Core SQL (Sections 1–46) — each with banking example & interview angle.
+- Part IV: Banking Domain Deep Dive (SCD, Star Schema, CDC, Reconciliation, etc.)
+- Part V: 100+ Interview Questions (theory, scenario, coding, optimization).
+- Part VI: Cheat Sheets (execution order, window patterns, join decision tree).
+
+================================================================================
+PART I — FOUNDATIONS (SECTIONS 1–11)
+================================================================================
+
+--------------------------------------------------------------------------------
+SECTION 1: DATABASES, DBMS & DATA MODELS
+--------------------------------------------------------------------------------
+Data: Raw stored facts. Database: Organized collection. DBMS: Software to store/
+retrieve data securely & consistently.
+
+Banking Context:
+- OLTP (Online Transaction Processing): Handles day-to-day banking — deposits,
+  withdrawals, transfers. Needs ACID, high concurrency, row-level locking.
+- OLAP (Online Analytical Processing): Reporting, fraud analytics, regulatory
+  reporting (Basel III, IFRS 9). Needs bulk reads, columnar storage.
+- Relational DB: MySQL, PostgreSQL, Oracle, SQL Server (standard in core banking).
+- Non-Relational: MongoDB (KYC docs), Cassandra (event logs), Redis (session/cache).
+
+Interview Angle:
+Q: "Why is a relational DB preferred in core banking over NoSQL?"
+A: ACID compliance, referential integrity, mature transaction support, strong
+   consistency — critical for money movement. NoSQL chosen for scale/speed when
+   consistency can be eventual (e.g., audit logs, clickstreams).
+
+Pitfall: Don't confuse "banking" with "everything relational." Modern banks use
+polyglot persistence — RDBMS for ledgers, NoSQL for logs/docs.
+
+--------------------------------------------------------------------------------
+SECTION 2: SQL BASICS, DDL/DML/DQL/DCL/TCL
+--------------------------------------------------------------------------------
+Command Categories:
+- DDL: CREATE, ALTER, DROP, TRUNCATE, RENAME (structure)
+- DML: INSERT, UPDATE, DELETE, MERGE (data)
+- DQL: SELECT (read)
+- DCL: GRANT, REVOKE (access)
+- TCL: COMMIT, ROLLBACK, SAVEPOINT (transaction control)
+
+Banking Example:
+CREATE TABLE account_txn (
+    txn_id      BIGINT PRIMARY KEY,
+    acct_no     VARCHAR(20) NOT NULL,
+    txn_type    VARCHAR(10) CHECK (txn_type IN ('CR','DR')),
+    amount      DECIMAL(15,2) NOT NULL CHECK (amount > 0),
+    txn_ts      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    status      VARCHAR(10) DEFAULT 'POSTED',
+    created_by  VARCHAR(50),
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+Interview Angle:
+Q: "Why use DECIMAL/NUMERIC for money, not FLOAT?"
+A: FLOAT is binary floating point and cannot represent 0.10 exactly — accumulating
+   rounding errors over millions of transactions is unacceptable. DECIMAL(15,2) is
+   exact. This is a classic banking interview question.
+
+Q: "Difference between DELETE, TRUNCATE, DROP?"
+A: DELETE = DML, row-by-row, rollback-able, fires triggers, supports WHERE.
+   TRUNCATE = DDL, deallocates pages, usually not rollback-able, resets identity.
+   DROP = DDL, removes structure + data + indexes + constraints.
+
+--------------------------------------------------------------------------------
+SECTION 3: DATA TYPES (BANKING STANDARD CHOICES)
+--------------------------------------------------------------------------------
+| Data Type        | Use Case in Banking                              |
+|------------------|--------------------------------------------------|
+| BIGINT           | Transaction IDs, account numbers (surrogate)     |
+| DECIMAL(p,s)     | Amounts, balances, interest, FX rates            |
+| VARCHAR(n)       | Names, IFSC, SWIFT codes                         |
+| CHAR(n)          | Fixed-length codes (currency ISO-3, country ISO-2)|
+| DATE             | Value date, posting date                         |
+| TIMESTAMP (TZ)   | Transaction timestamps (always with timezone!)   |
+| BOOLEAN/BIT      | Flags (is_active, is_flagged_fraud)              |
+| BLOB/VARBINARY   | Encrypted PII, signatures                        |
+
+Critical Banking Rules:
+1. Money = DECIMAL(19,4) or DECIMAL(15,2) — NEVER FLOAT/REAL.
+2. Timestamps must be TIMESTAMP WITH TIME ZONE — banks operate globally.
+3. Currency codes: CHAR(3) ISO-4217 (USD, INR, EUR).
+4. Never store PAN (card number) in plaintext — use tokenization (PCI-DSS).
+
+Interview Q: "How would you store interest rates?" → DECIMAL(10,6) (6 decimals
+for precision). "Exchange rates?" → DECIMAL(18,8) to cover crypto & micro-cap FX.
+
+--------------------------------------------------------------------------------
+SECTION 4: CREATE TABLE / CONSTRAINTS
+--------------------------------------------------------------------------------
+Constraints in Banking:
+- PRIMARY KEY: Guarantees unique row identity (surrogate ID preferred).
+- FOREIGN KEY: Referential integrity (txn.acct_no → account.acct_no).
+- UNIQUE: Natural keys (IFSC code, txn reference number).
+- NOT NULL: Essential fields (amount, txn_ts, account_no).
+- CHECK: Business rules (amount > 0, txn_type IN ('CR','DR')).
+- DEFAULT: Audit columns (created_at, status='POSTED').
+
+Banking Example — Referential Integrity Across Ledger:
+CREATE TABLE account (
+    acct_id      BIGINT PRIMARY KEY,
+    acct_no      VARCHAR(20) UNIQUE NOT NULL,
+    cust_id      BIGINT NOT NULL,
+    balance      DECIMAL(19,4) DEFAULT 0,
+    status       VARCHAR(10) CHECK (status IN ('ACTIVE','FROZEN','CLOSED')),
+    opened_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE txn (
+    txn_id       BIGINT PRIMARY KEY,
+    acct_id      BIGINT NOT NULL,
+    amount       DECIMAL(19,4) CHECK (amount > 0),
+    txn_type     CHAR(2) CHECK (txn_type IN ('CR','DR')),
+    txn_ts       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (acct_id) REFERENCES account(acct_id) ON DELETE RESTRICT
+);
+
+Interview Q: "Why use surrogate keys (acct_id) instead of natural (acct_no) as PK?"
+A: Natural keys are large (VARCHAR), can change (account renumbering), and are
+   business data — exposing them in FKs leaks info. Surrogates are stable, small,
+   and join faster (BIGINT vs VARCHAR).
+
+--------------------------------------------------------------------------------
+SECTION 5: INSERT / UPDATE / DELETE — BEST PRACTICES
+--------------------------------------------------------------------------------
+INSERT (Single):
+INSERT INTO txn (txn_id, acct_id, amount, txn_type) VALUES (1, 101, 500.00, 'CR');
+
+INSERT (Multi-row / Bulk) — always batch:
+INSERT INTO txn (txn_id, acct_id, amount, txn_type) VALUES
+(2,101,300.00,'DR'),(3,102,1500.00,'CR'),(4,102,50.00,'DR');
+
+UPDATE (ALWAYS with WHERE in banking — no exceptions):
+UPDATE account SET balance = balance - 100 WHERE acct_id = 101 AND balance >= 100;
+-- Note the WHERE balance >= 100 — this enforces "no negative balance" at SQL level.
+
+DELETE (Soft Delete Preferred in Banking):
+UPDATE account SET status = 'CLOSED', closed_at = CURRENT_TIMESTAMP WHERE acct_id=101;
+-- Banks rarely hard-delete — audit trail required by regulators (RBI/SEBI/FCA).
+
+MERGE / UPSERT (Critical in banking ETL):
+MERGE INTO account tgt
+USING staging src ON (tgt.acct_no = src.acct_no)
+WHEN MATCHED THEN UPDATE SET balance = src.balance
+WHEN NOT MATCHED THEN INSERT (acct_no, balance) VALUES (src.acct_no, src.balance);
+
+Interview Q: "What is idempotency and why does it matter in banking?"
+A: An operation is idempotent if running it multiple times gives the same result.
+   Critical in ETL/retries: if a load job fails halfway and re-runs, we must not
+   double-credit. Implement with MERGE keyed on txn_reference, or WHERE NOT EXISTS.
+
+Pitfall: Forgetting WHERE in UPDATE/DELETE — in banking this is a P1 incident.
+Mitigation: Run SELECT first with the same WHERE, then wrap in transaction and
+test with ROLLBACK before COMMIT.
+
+--------------------------------------------------------------------------------
+SECTION 6: SELECT / WHERE / LOGICAL OPERATORS
+--------------------------------------------------------------------------------
+Basic Query:
+SELECT acct_no, balance FROM account WHERE status = 'ACTIVE' AND balance > 1000;
+
+Operators: =, <>, <, <=, >, >=, AND, OR, NOT, IN, BETWEEN, LIKE, IS NULL.
+
+Banking Examples:
+-- Customers with high balance
+SELECT cust_id FROM account WHERE balance BETWEEN 10000 AND 50000;
+
+-- Recently active customers
+SELECT DISTINCT cust_id FROM txn WHERE txn_ts >= CURRENT_DATE - INTERVAL '30' DAY;
+
+Interview Q: "Difference between `=` and `IS` for NULL?"
+A: `=` returns UNKNOWN for NULL (never TRUE), so `WHERE col = NULL` returns no rows.
+   Use `IS NULL` / `IS NOT NULL`.
+
+Q: "How do you find NULLs efficiently?"
+A: Indexed NULLs differ by DBMS. Postgres indexes NULLs by default; Oracle does not.
+   For heavy NULL-filtered queries, create partial indexes: WHERE col IS NULL.
+
+--------------------------------------------------------------------------------
+SECTION 7: ORDER BY / DISTINCT / LIMIT
+--------------------------------------------------------------------------------
+SELECT * FROM txn ORDER BY txn_ts DESC LIMIT 100;             -- latest 100
+SELECT * FROM txn ORDER BY txn_ts DESC LIMIT 100 OFFSET 200;  -- pagination
+SELECT DISTINCT cust_id FROM txn WHERE amount > 10000;
+
+Banking Use Cases:
+- Latest N transactions per account (needs window function — see Section 30).
+- Distinct customers with high-value transactions.
+- Report pagination for regulatory extracts.
+
+Pitfall: DISTINCT on large tables is expensive (sort/hash). Prefer GROUP BY when
+combined with aggregation, or EXISTS for uniqueness checks.
+
+Performance: Always pair LIMIT with ORDER BY that can use an index
+(txn_ts indexed → fast top-N).
+
+--------------------------------------------------------------------------------
+SECTION 8: NULLS — BANKING SEMANTICS
+--------------------------------------------------------------------------------
+NULL = unknown / not applicable. Different from 0 and ''.
+
+Three-Valued Logic: TRUE, FALSE, UNKNOWN (NULL propagates).
+
+Banking Example — this is critical for correctness:
+SELECT * FROM account WHERE closed_at IS NULL;          -- active accounts
+SELECT * FROM account WHERE closed_at IS NOT NULL;      -- closed accounts
+SELECT * FROM txn WHERE reversed_txn_id IS NULL;        -- non-reversed txns
+
+COALESCE: fallback chain
+SELECT COALESCE(phone, mobile, email, 'NO_CONTACT') FROM customer;
+
+NULLIF: return NULL if equal (avoids divide-by-zero)
+SELECT total_amount / NULLIF(count, 0) AS avg_amount FROM summary;
+
+Aggregations & NULL:
+- COUNT(*) counts rows, COUNT(col) ignores NULLs.
+- SUM/AVG/MIN/MAX ignore NULLs — be careful! AVG(amount) over rows with NULL
+  gives average of non-NULL only. If a missing txn should count as 0, use
+  AVG(COALESCE(amount,0)).
+
+Interview Q: "How do you handle a division by zero in a banking report?"
+A: `SELECT amount / NULLIF(txn_count, 0) FROM ...` — NULL propagates so the row
+   returns NULL (or use COALESCE to return 0, depending on business rule).
+
+--------------------------------------------------------------------------------
+SECTION 9: CASE EXPRESSION & CONDITIONAL LOGIC
+--------------------------------------------------------------------------------
+CASE is SQL's if/else — used everywhere in banking reporting.
+
+Risk-tier classification:
+SELECT acct_no,
+       amount,
+       CASE
+           WHEN amount >= 1000000 THEN 'HIGH'
+           WHEN amount >= 100000 THEN 'MEDIUM'
+           ELSE 'LOW'
+       END AS risk_tier
+FROM txn;
+
+Conditional aggregation (PIVOT pattern):
+SELECT cust_id,
+       SUM(CASE WHEN txn_type='CR' THEN amount ELSE 0 END) AS total_credits,
+       SUM(CASE WHEN txn_type='DR' THEN amount ELSE 0 END) AS total_debits
+FROM txn GROUP BY cust_id;
+
+Interview Q: "CASE vs DECODE?"
+A: CASE is ANSI SQL, supports any condition, works across all DBMS.
+   DECODE is Oracle-only, equality-only. Always prefer CASE.
+
+Pitfall: CASE evaluates WHEN in order — put most likely first for speed, and
+most restrictive first for correctness.
+
+--------------------------------------------------------------------------------
+SECTION 10: ALTER TABLE / SCHEMA EVOLUTION
+--------------------------------------------------------------------------------
+Add column:
+ALTER TABLE account ADD COLUMN risk_score INT DEFAULT 0;
+
+Rename:
+ALTER TABLE account RENAME COLUMN addr TO address;
+
+Drop column:
+ALTER TABLE account DROP COLUMN obsolete_field;
+
+Modify type (DBMS-specific):
+ALTER TABLE account ALTER COLUMN balance TYPE DECIMAL(19,4);
+
+Banking Gotchas:
+- Adding NOT NULL column to a huge table requires DEFAULT + backfill — plan downtime.
+- Dropping columns on 100M+ row tables can lock — use online DDL (pt-online-schema-
+  change in MySQL, or dbms_redefinition in Oracle).
+- ALTER TABLE ADD COLUMN with DEFAULT on Postgres 11+ is metadata-only (fast).
+
+Interview Q: "How do you add a NOT NULL column to a 500M-row table in production?"
+A: 1) Add nullable column. 2) Backfill in batches (e.g., 100k rows per commit).
+   3) Add NOT NULL constraint (may need a validation phase on Postgres: ADD
+   CONSTRAINT ... NOT VALID then VALIDATE). 4) Set DEFAULT for future rows.
+
+--------------------------------------------------------------------------------
+SECTION 11: PRAGMA / METADATA / INFORMATION_SCHEMA
+--------------------------------------------------------------------------------
+PRAGMA TABLE_INFO(t) in SQLite; INFORMATION_SCHEMA.COLUMNS in MySQL/Postgres/
+SQL Server; ALL_TAB_COLUMNS in Oracle.
+
+Banking Use Case — Data Lineage & Governance:
+Finding all tables with PII columns is a compliance requirement (GDPR, DPDP Act):
+SELECT table_name, column_name
+FROM information_schema.columns
+WHERE column_name ILIKE '%pan%' OR column_name ILIKE '%aadhaar%';
+
+Interview Q: "How do you find all tables referencing a specific customer column
+across a 200-table schema?"
+A: Query INFORMATION_SCHEMA.COLUMNS filtered by column_name; join with
+   INFORMATION_SCHEMA.KEY_COLUMN_USAGE to find FKs. For deeper lineage,
+   use a data catalog (Atlas, Collibra, DataHub).
+
+================================================================================
+PART II — INTERMEDIATE (SECTIONS 12–29)
+================================================================================
+
+--------------------------------------------------------------------------------
+SECTION 12: AGGREGATIONS (SUM, COUNT, AVG, MIN, MAX, STDDEV)
+--------------------------------------------------------------------------------
+Standard aggregations PLUS: STDDEV, VARIANCE, PERCENTILE_CONT, MEDIAN.
+
+Banking Example — daily reconciliation summary:
+SELECT acct_id,
+       COUNT(*) AS txn_count,
+       SUM(CASE WHEN txn_type='CR' THEN amount ELSE 0 END) AS total_credit,
+       SUM(CASE WHEN txn_type='DR' THEN amount ELSE 0 END) AS total_debit,
+       SUM(CASE WHEN txn_type='CR' THEN amount ELSE -amount END) AS net_flow,
+       MIN(amount) AS min_txn, MAX(amount) AS max_txn, AVG(amount) AS avg_txn
+FROM txn
+WHERE txn_ts >= CURRENT_DATE
+GROUP BY acct_id;
+
+Interview Q: "How do you calculate a median transaction amount?"
+A: Use PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY amount) — Postgres/Oracle.
+   SQL Server: PERCENTILE_CONT. MySQL: window function + row_number trick.
+
+Pitfall: COUNT(DISTINCT col) is expensive on large tables — consider approx
+count (HyperLogLog) for dashboards where precision isn't critical.
+
+--------------------------------------------------------------------------------
+SECTION 13: GROUP BY / HAVING — BANKING PATTERNS
+--------------------------------------------------------------------------------
+Rule: WHERE filters rows BEFORE grouping; HAVING filters groups AFTER.
+
+Pattern — find accounts with abnormal debit activity:
+SELECT acct_id, SUM(amount) AS total_debit
+FROM txn
+WHERE txn_ts >= CURRENT_DATE - INTERVAL '1' DAY
+  AND txn_type = 'DR'
+GROUP BY acct_id
+HAVING SUM(amount) > 500000;
+
+Interview Q: "Can HAVING reference a column not in GROUP BY?"
+A: Only if it's in an aggregate, or in some DBMS with relaxed rules (MySQL).
+   Standard: HAVING refers to grouped/aggregated expressions.
+
+Common Mistake: Using HAVING where WHERE belongs (adds unnecessary work).
+
+--------------------------------------------------------------------------------
+SECTION 14: NORMALIZATION (1NF–BCNF)
+--------------------------------------------------------------------------------
+1NF: Atomic columns, no repeating groups.
+2NF: 1NF + no partial dependency (non-key depends on whole composite key).
+3NF: 2NF + no transitive dependency (non-key depends only on PK).
+BCNF: Every determinant is a candidate key.
+
+Banking Context:
+- Core banking (OLTP) — highly normalized (3NF) to avoid anomalies.
+- Analytics (OLAP) — denormalized (star/snowflake) for fast reporting.
+
+Interview Q: "Show a transitive dependency violation in a banking schema."
+A: Customer(cust_id, name, branch_id, branch_name). branch_name depends on
+   branch_id, not cust_id → transitive. Fix: split to Branch(branch_id, branch_name).
+
+Denormalization trigger: regulatory reports joining 15 tables every night →
+create a denormalized fact table with pre-joined dimensions for speed.
+
+--------------------------------------------------------------------------------
+SECTION 15: KEYS & RELATIONSHIPS
+--------------------------------------------------------------------------------
+Super → Candidate → Primary · Alternate · Foreign · Composite · Surrogate · Natural.
+
+Banking Rule of Thumb:
+- Every entity has a surrogate BIGINT PK (acct_id, cust_id, txn_id).
+- Natural keys are UNIQUE not NULL (acct_no, IFSC, PAN_hash).
+- Foreign keys enforce referential integrity — yes, even in analytics (or use
+  soft FKs documented in a data catalog for performance on large facts).
+
+Interview Q: "Why not use natural PK (acct_no) everywhere?"
+A: 1) Larger storage (VARCHAR vs BIGINT). 2) Not stable (account renumbering).
+   3) Exposing business identifiers in FKs leaks info across systems.
+   4) Join performance on BIGINT is materially faster at scale.
+
+--------------------------------------------------------------------------------
+SECTION 16: REFERENTIAL ACTIONS
+--------------------------------------------------------------------------------
+ON DELETE: CASCADE | SET NULL | RESTRICT | NO ACTION | SET DEFAULT
+ON UPDATE: same options.
+
+Banking Guidance:
+- Core ledger: RESTRICT (never silently cascade-delete transactions).
+- Analytic facts: NO ACTION (managed by ETL, not DB).
+- CASCADE used carefully in child tables (e.g., customer → addresses) where
+  hard delete is acceptable and audited.
+
+Interview Q: "What's the difference between RESTRICT and NO ACTION?"
+A: Semantically similar in standard SQL; NO ACTION may defer to end of
+   transaction if DEFERRABLE. Practically, both prevent the parent action when
+   children exist. Use RESTRICT to fail fast.
+
+--------------------------------------------------------------------------------
+SECTION 17: JOINS — FULL DEEP DIVE
+--------------------------------------------------------------------------------
+INNER JOIN  — only matching rows (most common in banking ledgers).
+LEFT JOIN   — all left + matches (e.g., all accounts + their latest txn).
+RIGHT JOIN  — rare; rewrite as LEFT for readability.
+FULL OUTER  — reconciliation (find unmatched both sides).
+CROSS JOIN  — Cartesian product (careful; used for date dimension scaffolding).
+SELF JOIN   — hierarchy (employee-manager, customer-household).
+NATURAL JOIN— shorthand on same-name columns; avoid in production (implicit).
+
+Banking Example — Reconciliation (find txns without matching settlement):
+SELECT t.txn_id, t.amount
+FROM txn t
+LEFT JOIN settlement s ON t.txn_id = s.txn_id
+WHERE s.txn_id IS NULL;
+-- These are "missing settlements" — a real bank reconciliation query.
+
+Example — Latest txn per account (classic interview question):
+SELECT t.* FROM txn t
+JOIN (SELECT acct_id, MAX(txn_ts) AS max_ts FROM txn GROUP BY acct_id) m
+  ON t.acct_id = m.acct_id AND t.txn_ts = m.max_ts;
+-- Or with window function (better — see Section 30).
+
+Interview Q: "What happens to rows with NULLs in a join?"
+A: NULL never matches anything, even NULL=NULL. So NULL FKs won't be joined.
+   Use LEFT JOIN with IS NULL check to find orphans.
+
+Performance: 1) Index join columns. 2) Join smaller-to-larger (leads optimizer).
+3) Filter early. 4) Avoid function calls on join keys.
+
+--------------------------------------------------------------------------------
+SECTION 18: UNION / UNION ALL / INTERSECT / EXCEPT
+--------------------------------------------------------------------------------
+UNION ALL — concatenate (no dedup) — use for performance.
+UNION     — dedup (sort or hash) — expensive; use only when needed.
+INTERSECT — rows in both.
+EXCEPT / MINUS — rows in first not second.
+
+Banking Example — customers with accounts but no recent txn:
+SELECT cust_id FROM account
+EXCEPT
+SELECT acct.cust_id FROM account acct JOIN txn t ON acct.acct_id = t.acct_id
+  WHERE t.txn_ts >= CURRENT_DATE - INTERVAL '90' DAY;
+
+Rules: Same number of columns; compatible types; ORDER BY applies to whole result.
+
+Interview Q: "UNION vs UNION ALL performance?"
+A: UNION does extra DISTINCT (sort/hash) — 2–5x slower on large result sets.
+   Use UNION ALL unless dedup is required.
+
+--------------------------------------------------------------------------------
+SECTION 19: SUBQUERIES (SCALAR, ROW, TABLE, CORRELATED, DERIVED)
+--------------------------------------------------------------------------------
+Scalar:  WHERE amount > (SELECT AVG(amount) FROM txn)
+Row:     WHERE (a,b) = (SELECT x,y FROM t WHERE ...)
+Column:  WHERE acct_id IN (SELECT acct_id FROM account WHERE status='ACTIVE')
+Correlated: subquery references outer row (N+1 risk — see below)
+Derived table: FROM (SELECT ...) AS t (subquery in FROM)
+
+Banking Example — flag accounts above company average:
+SELECT acct_id, SUM(amount) AS total
+FROM txn
+GROUP BY acct_id
+HAVING SUM(amount) > (SELECT AVG(acct_total) FROM (SELECT SUM(amount) acct_total
+    FROM txn GROUP BY acct_id) t);
+
+Interview Q: "Subquery vs JOIN — when to use which?"
+A: Use JOIN when you need columns from both tables & clear matching.
+   Use subquery for filtering/aggregation where only one side's data is returned.
+   Correlated subqueries can be slow (executed per outer row) — prefer window
+   functions or pre-aggregated joins.
+
+--------------------------------------------------------------------------------
+SECTION 20: EXISTS vs IN — CRITICAL INTERVIEW QUESTION
+--------------------------------------------------------------------------------
+IN:       Compare against list. NULL-sensitive (col IN (NULL) is UNKNOWN).
+EXISTS:   Semi-join — short-circuits on first match. NULL-safe.
+NOT IN:   Tricky with NULLs — if subquery returns NULL, whole predicate UNKNOWN.
+NOT EXISTS: Safe alternative.
+
+Banking Example:
+-- Find customers with at least one high-value txn
+SELECT * FROM customer c
+WHERE EXISTS (SELECT 1 FROM txn t WHERE t.cust_id = c.cust_id AND t.amount>100000);
+
+-- WRONG if subquery may contain NULLs:
+SELECT * FROM customer WHERE cust_id NOT IN (SELECT cust_id FROM txn WHERE amount>100000);
+-- If any txn has NULL cust_id → returns 0 rows.
+
+Performance: EXISTS generally faster for large correlated sets; IN faster for
+small static lists. Optimizers usually rewrite both — but NOT IN + NULL is a
+correctness bug, not just perf.
+
+--------------------------------------------------------------------------------
+SECTION 21: VIEWS (SIMPLE, MATERIALIZED, SECURITY)
+--------------------------------------------------------------------------------
+Simple View:
+CREATE VIEW active_accounts AS
+SELECT acct_id, acct_no, balance FROM account WHERE status='ACTIVE';
+
+Materialized View (Postgres/Oracle) — physically stored, refresh on demand:
+CREATE MATERIALIZED VIEW mv_daily_summary AS
+SELECT acct_id, SUM(amount) AS total FROM txn WHERE txn_ts >= CURRENT_DATE
+GROUP BY acct_id;
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv_daily_summary;
+
+Banking Use Case:
+- Simple views: row-level security & abstraction (e.g., hide PAN).
+- Materialized views: regulatory reports, daily balance snapshots — refresh in
+  ETL windows.
+
+Interview Q: "View vs Materialized View?"
+A: View is a stored query (evaluated each time — no storage, always fresh).
+   Materialized view stores results (fast read, stale until REFRESH — use for
+   heavy aggregations and cross-region latency).
+
+--------------------------------------------------------------------------------
+SECTION 22: INDEXES — DEEP DIVE
+--------------------------------------------------------------------------------
+Types: B-Tree (default), Hash (equality only), Unique, Composite, Partial,
+       Covering, Full-text, GIN/GiST (Postgres for JSON/arrays).
+
+Banking Examples:
+CREATE INDEX idx_txn_ts ON txn(txn_ts);                        -- time-range scans
+CREATE INDEX idx_acct_ts ON txn(acct_id, txn_ts DESC);         -- account history
+CREATE UNIQUE INDEX ux_txn_ref ON txn(txn_reference);          -- idempotency
+CREATE INDEX idx_active_acct ON account(acct_id) WHERE status='ACTIVE'; -- partial
+
+Composite Index Rules (Leftmost Prefix):
+Index (a, b, c) supports: WHERE a, (a,b), (a,b,c). NOT b alone, NOT (b,c).
+
+Banking Gotchas:
+- Too many indexes → slow INSERT/UPDATE (banking has high write volume). 5-8
+  indexes per hot table max.
+- Index every column used in WHERE + JOIN + ORDER BY; skip columns never queried.
+- Use covering index for reporting queries: CREATE INDEX ... INCLUDE (amount, ts).
+
+Interview Q: "How do you decide which index to create?"
+A: 1) Look at slow queries (pg_stat_statements, slow log). 2) Check EXPLAIN plans
+   for Seq Scan. 3) Add index on filter + join columns. 4) Test write impact.
+   5) Drop unused indexes (pg_stat_user_indexes).
+
+Q: "Why is my index not being used?"
+A: Common causes: 1) Function on column (WHERE YEAR(d)=2024 → no index). Use
+   range: WHERE d >= '2024-01-01' AND d < '2025-01-01'.
+   2) Type mismatch (VARCHAR vs INT). 3) OR across unindexed columns.
+   4) Low selectivity (e.g., is_active on mostly-active table).
+   5) Stale stats — run ANALYZE.
+
+--------------------------------------------------------------------------------
+SECTION 23: EXPLAIN / EXPLAIN ANALYZE
+--------------------------------------------------------------------------------
+EXPLAIN SELECT * FROM txn WHERE acct_id = 101;
+EXPLAIN ANALYZE SELECT ...;  -- Postgres: runs & shows actual rows/time
+
+Look for in plan:
+- Seq Scan (full table scan) on large table → missing index.
+- Nested Loop with high loops → potential N+1.
+- Hash Join / Merge Join (good for large sets).
+- Sorts spilling to disk ("external merge") → increase work_mem.
+- Rows estimate vs actual (mismatch = stale stats → ANALYZE).
+
+Banking Interview Q: "Query was fast yesterday, slow today. First step?"
+A: EXPLAIN ANALYZE — look for: plan change (missing index / stale stats),
+   data growth, lock contention, parameter sniffing (SQL Server), or bloat.
+
+--------------------------------------------------------------------------------
+SECTION 24: PARTITIONING (BANKING ESSENTIAL)
+--------------------------------------------------------------------------------
+Range partition (most common for time-series banking data):
+CREATE TABLE txn (
+    txn_id BIGINT, acct_id BIGINT, amount DECIMAL(19,4), txn_ts TIMESTAMP
+) PARTITION BY RANGE (txn_ts);
+
+CREATE TABLE txn_2024_q1 PARTITION OF txn FOR VALUES FROM ('2024-01-01') TO ('2024-04-01');
+
+Types: Range (date), List (region/currency), Hash (customer_id % N).
+Benefits: partition pruning (only scan relevant partitions), fast archival (detach/
+drop old partition), parallel scans, smaller indexes.
+
+Banking Pattern: partition by txn_ts (monthly or quarterly), archive 7+ years for
+compliance (RBI: 8 years, GDPR: 5 years for some records).
+
+Interview Q: "How would you archive 10 years of txn data but keep queries fast?"
+A: Partition by month. Detach old partitions → move to cold storage. Keep a view
+   that UNIONs hot + archive. Or use tiered storage (S3 + Athena/Redshift Spectrum).
+
+--------------------------------------------------------------------------------
+SECTION 25: TRANSACTIONS & ACID
+--------------------------------------------------------------------------------
+Atomicity: All-or-nothing. Consistency: valid state transitions.
+Isolation: concurrent txns don't see uncommitted data. Durability: committed = persisted.
+
+Banking Example — atomic funds transfer:
+BEGIN;
+UPDATE account SET balance = balance - 500 WHERE acct_id = 101 AND balance >= 500;
+UPDATE account SET balance = balance + 500 WHERE acct_id = 102;
+INSERT INTO txn (acct_id, amount, txn_type) VALUES (101, 500, 'DR'), (102, 500, 'CR');
+COMMIT;
+-- If second UPDATE fails → first must roll back.
+
+Interview Q: "Why is ACID non-negotiable in banking?"
+A: A partial transfer (debit without credit) = money lost. Atomicity prevents this.
+   Isolation prevents double-spend. Durability prevents loss on crash. Regulators
+   (RBI, Basel) mandate it.
+
+Q: "What's the difference between optimistic and pessimistic locking?"
+A: Pessimistic (SELECT ... FOR UPDATE) locks rows — safe, lower concurrency.
+   Optimistic uses version numbers — checks at commit; better for read-heavy.
+   Banking: pessimistic on balance updates; optimistic on customer profile edits.
+
+--------------------------------------------------------------------------------
+SECTION 26: ISOLATION LEVELS & ANOMALIES
+--------------------------------------------------------------------------------
+Level            | Dirty Read | Non-Repeatable | Phantom
+READ UNCOMMITTED |    YES     |      YES       |  YES
+READ COMMITTED   |    NO      |      YES       |  YES    <- bank default (often)
+REPEATABLE READ  |    NO      |      NO        |  YES
+SERIALIZABLE     |    NO      |      NO        |  NO
+
+Anomaly Definitions:
+- Dirty Read: see uncommitted data.
+- Non-Repeatable Read: same row changes between two reads in same txn.
+- Phantom Read: new rows appear in range between two reads.
+
+Banking Scenario: At READ COMMITTED, a report run at 10:00 that reads balance then
+txn count may be inconsistent (a transfer happened in between). For consistent
+regulatory reports, use REPEATABLE READ or snapshot isolation (MVCC).
+
+Interview Q: "Which isolation level for a banking ledger and why?"
+A: READ COMMITTED default is often fine for OLTP (with row locks on updates).
+   For reports & reconciliation, use REPEATABLE READ / SNAPSHOT to get a
+   consistent point-in-time view. SERIALIZABLE rarely used due to lock contention.
+
+--------------------------------------------------------------------------------
+SECTION 27: SAVEPOINT & NESTED TRANSACTIONS
+--------------------------------------------------------------------------------
+BEGIN;
+INSERT INTO audit_log VALUES (...);
+SAVEPOINT before_risky_update;
+UPDATE risky_table SET ...;
+-- Oops, need to undo only this part:
+ROLLBACK TO SAVEPOINT before_risky_update;
+-- Continue with rest
+COMMIT;
+
+Banking Use Case: batch jobs where one record fails but you don't want to abort
+the whole batch — savepoint per record, roll back per-record failures, log them,
+continue.
+
+Pitfall: SAVEPOINTs hold locks longer — release as soon as possible.
+
+--------------------------------------------------------------------------------
+SECTION 28: WINDOW FUNCTIONS — GAME CHANGER FOR INTERVIEWS
+--------------------------------------------------------------------------------
+Key window functions:
+- ROW_NUMBER()  — unique sequence
+- RANK()        — rank with gaps
+- DENSE_RANK()  — rank without gaps
+- LAG/LEAD      — previous/next row
+- FIRST_VALUE / LAST_VALUE / NTH_VALUE
+- SUM/AVG/MIN/MAX OVER (...)  — running/total calculations
+- NTILE(n)      — bucket rows
+
+Banking Examples:
+1) Latest transaction per account:
+   SELECT * FROM (
+     SELECT t.*, ROW_NUMBER() OVER (PARTITION BY acct_id ORDER BY txn_ts DESC) rn
+     FROM txn t
+   ) x WHERE rn = 1;
+
+2) Running balance per account:
+   SELECT acct_id, txn_ts,
+          SUM(CASE WHEN txn_type='CR' THEN amount ELSE -amount END)
+              OVER (PARTITION BY acct_id ORDER BY txn_ts) AS running_balance
+   FROM txn;
+
+3) 7-day moving average of txn amount:
+   SELECT txn_ts,
+          AVG(amount) OVER (ORDER BY txn_ts ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)
+   FROM txn;
+
+4) Detect fraud pattern — 3+ txns within 10 min:
+   SELECT * FROM (
+     SELECT *, COUNT(*) OVER (PARTITION BY acct_id ORDER BY txn_ts
+                              RANGE BETWEEN INTERVAL '10' MINUTE PRECEDING AND CURRENT ROW) cnt
+     FROM txn
+   ) WHERE cnt >= 3;
+
+5) Rank customers by monthly spend:
+   SELECT cust_id, month, SUM(amount) spend,
+          RANK() OVER (PARTITION BY month ORDER BY SUM(amount) DESC) rnk
+   FROM txn GROUP BY cust_id, month;
+
+Interview Q: "ROW_NUMBER vs RANK vs DENSE_RANK?"
+A: Given values 10,20,20,30:
+   ROW_NUMBER → 1,2,3,4
+   RANK       → 1,2,2,4
+   DENSE_RANK → 1,2,2,3
+   Use ROW_NUMBER for dedup, DENSE_RANK for tiers, RANK for competitive ranking.
+
+Q: "How do you calculate month-over-month growth?"
+A: LAG(revenue) OVER (ORDER BY month) inside a CTE, then compute
+   (revenue - prev)/prev.
+
+--------------------------------------------------------------------------------
+SECTION 29: CTEs & RECURSIVE QUERIES
+--------------------------------------------------------------------------------
+CTE (WITH clause) — named temporary result; improves readability & can be
+recursive.
+
+Non-recursive:
+WITH monthly AS (
+  SELECT DATE_TRUNC('month', txn_ts) m, SUM(amount) total
+  FROM txn GROUP BY 1
+)
+SELECT m, total, LAG(total) OVER (ORDER BY m) prev, total - LAG(total) OVER (ORDER BY m) delta
+FROM monthly;
+
+Recursive CTE — hierarchies (org, category, account-chain):
+WITH RECURSIVE chain AS (
+  SELECT txn_id, reversed_txn_id, 1 AS depth FROM txn WHERE reversed_txn_id IS NULL
+  UNION ALL
+  SELECT t.txn_id, t.reversed_txn_id, c.depth+1
+  FROM txn t JOIN chain c ON t.reversed_txn_id = c.txn_id
+)
+SELECT * FROM chain ORDER BY depth;
+
+Banking Use Cases:
+- Org chart (employee-manager) for approval hierarchy.
+- Account linkages (parent-child for corporate accounts).
+- Txn reversal chains.
+
+Interview Q: "Why CTE over subquery?"
+A: Readability, reusability within the query, and recursive support. But be
+   careful — some DBMS materialize CTEs by default (older Postgres) which can
+   hurt performance. Newer Postgres (12+) inlines non-recursive CTEs.
+
+================================================================================
+PART III — ADVANCED (SECTIONS 30–46)
+================================================================================
+
+--------------------------------------------------------------------------------
+SECTION 30: ADVANCED WINDOW PATTERNS (INTERVIEW FAVORITES)
+--------------------------------------------------------------------------------
+Gaps & Islands (find consecutive days with txn):
+WITH s AS (SELECT DISTINCT acct_id, DATE(txn_ts) d FROM txn)
+SELECT acct_id, MIN(d) start_d, MAX(d) end_d, COUNT(*) days
+FROM (SELECT *, DATE(d) - INTERVAL '1 day' * ROW_NUMBER() OVER (PARTITION BY acct_id ORDER BY d) AS grp FROM s) x
+GROUP BY acct_id, grp;
+
+Nth-highest salary/amount:
+SELECT DISTINCT amount FROM txn ORDER BY amount DESC LIMIT 1 OFFSET 4; -- 5th highest
+
+Cumulative % (Pareto):
+SELECT cust_id, SUM(amount) spend,
+       SUM(SUM(amount)) OVER (ORDER BY SUM(amount) DESC) / SUM(SUM(amount)) OVER () pct
+FROM txn GROUP BY cust_id;
+
+Moving window with ROWS vs RANGE:
+- ROWS BETWEEN 6 PRECEDING AND CURRENT ROW = last 7 physical rows.
+- RANGE BETWEEN ... = based on ORDER BY values (e.g., last 7 days if ordered by date).
+
+--------------------------------------------------------------------------------
+SECTION 31: PIVOT / UNPIVOT (MANUAL AND NATIVE)
+--------------------------------------------------------------------------------
+Manual PIVOT using CASE:
+SELECT acct_id,
+       SUM(CASE WHEN txn_type='CR' THEN amount ELSE 0 END) credits,
+       SUM(CASE WHEN txn_type='DR' THEN amount ELSE 0 END) debits
+FROM txn GROUP BY acct_id;
+
+Oracle/SQL Server native PIVOT:
+SELECT * FROM (SELECT acct_id, txn_type, amount FROM txn)
+PIVOT (SUM(amount) FOR txn_type IN ('CR' AS credit, 'DR' AS debit));
+
+Banking Use Case: monthly columns for regulatory report (Jan, Feb, ... Dec).
+Use CASE-pivot when portability is required; native when available.
+
+--------------------------------------------------------------------------------
+SECTION 32: MERGE / UPSERT — ETL BACKBONE
+--------------------------------------------------------------------------------
+MERGE INTO target t
+USING source s ON t.key = s.key
+WHEN MATCHED AND s.updated_at > t.updated_at THEN UPDATE SET ...
+WHEN NOT MATCHED THEN INSERT (...)
+WHEN NOT MATCHED BY SOURCE THEN DELETE;   -- optional, SQL Server
+
+Postgres UPSERT:
+INSERT INTO t (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+
+MySQL:
+INSERT INTO t VALUES (1,'a') ON DUPLICATE KEY UPDATE v = VALUES(v);
+
+Banking Use: idempotent loads, CDC applications, dimension updates.
+Pitfall: MERGE has race conditions (concurrent merge) — wrap in transaction; use
+unique constraints on key to fail-safe.
+
+--------------------------------------------------------------------------------
+SECTION 33: STORED PROCEDURES & FUNCTIONS
+--------------------------------------------------------------------------------
+Procedure (returns nothing, can have DML):
+CREATE PROCEDURE post_txn(IN p_acct BIGINT, IN p_amt DECIMAL, IN p_type CHAR(2))
+LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE account SET balance = balance + CASE WHEN p_type='CR' THEN p_amt ELSE -p_amt END
+   WHERE acct_id = p_acct;
+  INSERT INTO txn (acct_id, amount, txn_type) VALUES (p_acct, p_amt, p_type);
+END $$;
+
+Function (returns a value, usually pure):
+CREATE FUNCTION get_balance(p_acct BIGINT) RETURNS DECIMAL
+LANGUAGE sql AS $$ SELECT balance FROM account WHERE acct_id = p_acct $$;
+
+Interview Q: "Procedure vs Function?"
+A: Function returns a value, can be used in SELECT, usually no DML (DBMS-dependent).
+   Procedure performs actions (DML/DDL), called via CALL, can have transactions.
+   Banking: use procedures for business flows (post transfer), functions for lookups.
+
+Pitfall: Business logic in DB = hard to version/deploy. Prefer app-layer for new
+code; keep procedures for legacy or heavy batch.
+
+--------------------------------------------------------------------------------
+SECTION 34: TRIGGERS & AUDIT
+--------------------------------------------------------------------------------
+Row-level trigger example (audit):
+CREATE TRIGGER trg_audit AFTER UPDATE ON account
+FOR EACH ROW
+EXECUTE FUNCTION log_changes();
+
+CREATE FUNCTION log_changes() RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO audit_log(tbl, pk, old_val, new_val, changed_by, changed_at)
+  VALUES ('account', OLD.acct_id, OLD.balance, NEW.balance, current_user, now());
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+Banking Use: mandatory audit trail for balance changes, regulatory compliance.
+Pitfall: triggers add latency & hide logic. For high-throughput, use CDC
+(Debezium) or application-level audit instead.
+
+--------------------------------------------------------------------------------
+SECTION 35: PERMISSIONS & ROLES
+--------------------------------------------------------------------------------
+CREATE ROLE analyst;
+GRANT SELECT ON txn, account TO analyst;
+CREATE ROLE app_writer;
+GRANT INSERT, UPDATE ON txn TO app_writer;
+
+Row-level security (Postgres):
+ALTER TABLE txn ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_txn ON txn FOR SELECT TO analyst
+USING (acct_id IN (SELECT acct_id FROM account WHERE cust_id = current_user));
+
+Banking Compliance: SOC2/PCI-DSS require least-privilege, segregated roles
+(app vs analyst vs DBA), and audited privileged access.
+
+Interview Q: "How do you implement row-level security in a shared-schema bank?"
+A: RLS with session variables (current_tenant), policies per role. Alternate:
+   separate schemas per tenant, or separate DBs for strong isolation.
+
+--------------------------------------------------------------------------------
+SECTION 36: STRING / NUMERIC / DATE FUNCTIONS (BANKING RECIPES)
+--------------------------------------------------------------------------------
+String:
+UPPER, LOWER, TRIM, SUBSTR, CONCAT, ||, REPLACE, INSTR, SPLIT_PART.
+Banking: mask PAN → 'XXXXXXXXXXXX' || RIGHT(pan,4).
+
+Numeric:
+ROUND, CEIL, FLOOR, ABS, MOD, POWER, SQRT.
+Banking: interest calc → ROUND(principal * rate * days/365, 2).
+
+Date (most-tested in interviews):
+CURRENT_DATE, CURRENT_TIMESTAMP, EXTRACT, DATE_TRUNC, DATE_ADD/SUB, DATEDIFF,
+AGE (Postgres), LAST_DAY (MySQL/Oracle).
+
+Banking Example — first day of current month:
+DATE_TRUNC('month', CURRENT_DATE)
+
+Days between value date and posting date:
+DATE_PART('day', posting_ts - value_ts)
+
+Banking calendar (skip weekends):
+SELECT d FROM generate_series('2024-01-01'::date, '2024-12-31'::date, '1 day') d
+WHERE EXTRACT(DOW FROM d) NOT IN (0,6);
+
+--------------------------------------------------------------------------------
+SECTION 37: SEQUENCES / AUTO-INCREMENT / IDENTITY
+--------------------------------------------------------------------------------
+Sequences (portable, better than IDENTITY in banking):
+CREATE SEQUENCE txn_seq START 1000000 INCREMENT 1 CACHE 50;
+INSERT INTO txn(txn_id, ...) VALUES (NEXTVAL('txn_seq'), ...);
+
+Identity/Auto-inc variants:
+MySQL AUTO_INCREMENT | PostgreSQL SERIAL | SQL Server IDENTITY | SQLite AUTOINCREMENT.
+
+Banking Rule: Do NOT rely on auto-increment for high-volume txn IDs — use
+sequences with CACHE, or distributed IDs (Snowflake, ULID) for scale-out.
+
+Interview Q: "What is a sequence CACHE and why use it?"
+A: Cache pre-allocates IDs in memory — faster but gaps on crash. Banking accepts
+   gaps in surrogate IDs (idempotency uses txn_reference, not ID).
+
+--------------------------------------------------------------------------------
+SECTION 38: BACKUP & RECOVERY (DBA BASICS FOR DEs)
+--------------------------------------------------------------------------------
+Postgres: pg_dump / pg_restore, PITR with WAL archiving.
+MySQL: mysqldump, binlog for PITR, XtraBackup for hot backups.
+SQLite: .backup, or file copy when offline.
+PITR (point-in-time recovery): replay WAL/binlog to a timestamp.
+Banking: RPO ≈ 0, RTO < 1h for core ledger. Use primary + synchronous replica +
+          backup window aligned with regulators.
+
+Interview Q: "How would you recover from an accidental DELETE at 14:32?"
+A: 1) Stop writes if possible. 2) Restore last full backup to a NEW instance.
+   3) Replay WAL/binlog until 14:31:59. 4) Diff and merge lost rows back to
+   primary. 5) Root cause: add soft-delete + WHERE-guard triggers.
+
+--------------------------------------------------------------------------------
+SECTION 39: OPTIMIZATION TECHNIQUES (BANKING-SCALE)
+--------------------------------------------------------------------------------
+1) Indexes: cover WHERE/JOIN/ORDER BY; composite with leftmost prefix; partial
+   for status filters; avoid over-indexing write-hot tables.
+2) Query patterns: avoid SELECT *; push filters to WHERE; use EXISTS not IN;
+   use UNION ALL when dedup not needed; avoid functions on indexed cols.
+3) Batch updates: chunked (10k–50k) commits to avoid lock escalation & WAL
+   explosion.
+4) Statistics: ANALYZE regularly; check pg_stat_user_tables.
+5) Partition large tables (txn_ts by month).
+6) Materialized views for heavy aggregations.
+7) Read replicas for reporting / ETL extracts.
+8) Connection pooling (PgBouncer) — banking apps often open 1000s of conns.
+9) Avoid cursors — set-based is faster.
+10) Use COPY / bulk insert (Postgres COPY, MySQL LOAD DATA) for loads.
+
+Interview Q: "A nightly reconciliation query takes 4 hours. How do you fix?"
+A: Profile with EXPLAIN ANALYZE → likely full scan or repeated subquery.
+   1) Add composite index on (acct_id, txn_ts) or partition by txn_ts.
+   2) Rewrite correlated subqueries as joins / window functions.
+   3) Pre-aggregate into a summary table (materialized view) refreshed per ETL.
+   4) Consider parallel query (max_parallel_workers). 5) Partition by date to
+   scan only current period.
+
+--------------------------------------------------------------------------------
+SECTION 40: BULK LOADING (COPY, LOAD DATA, SQL*Loader)
+--------------------------------------------------------------------------------
+Postgres:
+COPY txn FROM '/path/file.csv' WITH (FORMAT csv, HEADER true, DELIMITER ',');
+MySQL:
+LOAD DATA INFILE '/path/file.csv' INTO TABLE txn FIELDS TERMINATED BY ',' IGNORE 1 LINES;
+Oracle: SQL*Loader / External Tables.
+
+Banking Use: EOD (end-of-day) files, NACHA/ISO20022, card settlement files.
+Pitfalls: disable indexes/triggers during load (perf), enable NOT NULL after load,
+         use UNLOGGED tables in Postgres for staging.
+
+Interview Q: "How do you load 500M rows in under 30 minutes?"
+A: 1) Parallel load (multiple files/partitions). 2) COPY over INSERT. 3) Disable
+   triggers/constraints during load, re-enable after. 4) Minimal indexes on
+   staging; build after load. 5) Load into partitioned tables (per-file per-partition).
+
+--------------------------------------------------------------------------------
+SECTION 41: SLOWLY CHANGING DIMENSIONS (SCD) — MUST-KNOW FOR BANKING DW
+--------------------------------------------------------------------------------
+SCD Type 1 — overwrite (no history). E.g., customer phone number.
+SCD Type 2 — add new row with valid_from, valid_to, is_current. E.g., customer
+address history for compliance.
+SCD Type 3 — add "previous_value" column. Rarely used; limited history.
+
+SCD Type 2 Example (Postgres):
+CREATE TABLE dim_customer (
+  cust_key     BIGINT PRIMARY KEY,       -- surrogate
+  cust_id      BIGINT,                   -- natural
+  name         VARCHAR(200),
+  address      TEXT,
+  valid_from   TIMESTAMP,
+  valid_to     TIMESTAMP,
+  is_current   BOOLEAN DEFAULT TRUE
+);
+
+-- Applying an update:
+UPDATE dim_customer SET valid_to = CURRENT_TIMESTAMP, is_current = FALSE
+WHERE cust_id = 1001 AND is_current = TRUE;
+INSERT INTO dim_customer (cust_key, cust_id, name, address, valid_from, valid_to, is_current)
+VALUES (NEXTVAL('dim_customer_key_seq'), 1001, 'New Name', 'New Addr',
+        CURRENT_TIMESTAMP, '9999-12-31', TRUE);
+
+Banking Relevance: KYC address changes, risk-rating changes — regulators demand
+history. Joins must pick `is_current = TRUE` for "today's view" and use date
+range for "as-of" queries.
+
+Interview Q: "Why SCD Type 2 over Type 1 for KYC data?"
+A: Type 1 loses history; auditors (RBI/AML) need to know which address was on
+   file when a transaction occurred — Type 2 preserves this.
+
+--------------------------------------------------------------------------------
+SECTION 42: STAR vs SNOWFLAKE SCHEMA
+--------------------------------------------------------------------------------
+Star Schema: 1 fact table, denormalized dimensions. Fast, simple, most common.
+Snowflake: dimensions normalized into sub-dimensions. Saves storage, slower joins.
+
+Banking Example — Star:
+FACT_TXN(txn_id, cust_key, acct_key, date_key, product_key, amount, fee)
+DIM_CUSTOMER, DIM_ACCOUNT, DIM_DATE, DIM_PRODUCT (each flat).
+
+Interview Q: "Which is preferred for a bank DWH?"
+A: Star for most marts (performance, simplicity). Snowflake for very large
+   dimensions with shared attributes (e.g., product hierarchy, geography) where
+   normalization reduces redundancy — but join cost increases.
+
+--------------------------------------------------------------------------------
+SECTION 43: FACT & DIMENSION TABLES (BANKING MODELING)
+--------------------------------------------------------------------------------
+Fact Table: measurable events (txn, payment, claim). Rows = events. Columns =
+foreign keys + measures (amount, fee) + degenerate dims (txn_ref).
+Dimension Table: descriptive context (customer, account, product, date, branch).
+Grain: the business event at lowest level (one row per transaction, not per day).
+
+Banking Fact Types:
+- Transaction fact (one row per txn).
+- Snapshot fact (daily balance per account — semi-additive).
+- Accumulating snapshot (loan lifecycle — origination → disbursement → closure).
+- Factless fact (customer-product enrollment — no measure).
+
+Interview Q: "What is a degenerate dimension?"
+A: A dimension key stored directly in the fact (e.g., txn_reference) without a
+   separate dimension table. Used when the attribute has no additional context.
+
+--------------------------------------------------------------------------------
+SECTION 44: DATA RECONCILIATION & QUALITY CHECKS
+--------------------------------------------------------------------------------
+Banking reconciliation patterns:
+1) Row count match: SELECT COUNT(*) FROM src vs tgt.
+2) Sum match: SELECT SUM(amount) FROM src vs tgt.
+3) Hash comparison: MD5(SUM(amount||id)) across both — fast integrity check.
+4) Exception reports: rows in source not in target (LEFT JOIN ... WHERE tgt IS NULL).
+5) Duplicate detection: GROUP BY natural_key HAVING COUNT(*) > 1.
+6) Null checks: NOT NULL violations, referential orphan FKs.
+7) Range checks: amount > 0, txn_ts within business window.
+
+Banking Interview Q: "Design a nightly reconciliation job."
+A: 1) Extract source daily extract. 2) Load to staging. 3) Run checks: counts,
+   sums, exceptions. 4) Reconcile against GL / core banking. 5) If mismatch,
+   trigger alert & block downstream. 6) Log to audit table with run_id.
+
+--------------------------------------------------------------------------------
+SECTION 45: CDC (CHANGE DATA CAPTURE) & IDEMPOTENCY
+--------------------------------------------------------------------------------
+CDC techniques:
+- Trigger-based (heavy, reliable).
+- Log-based (Debezium, GoldenGate — reads DB redo/WAL) — preferred.
+- Timestamp-based polling (simple, misses deletes).
+- Snapshot diff (slow, periodic).
+
+Banking Use: feed downstream (risk, AML, DWH) with near-real-time changes without
+loading the OLTP DB.
+
+Idempotency (must-know):
+- Every ETL load keyed by (source_system, source_txn_ref, event_ts).
+- Use MERGE / ON CONFLICT / WHERE NOT EXISTS.
+- Log run_id per batch — enables safe replay.
+
+Interview Q: "Job failed after loading 60% of a batch. How do you recover safely?"
+A: Re-run with same batch_id — idempotency ensures no duplicates. Verify counts.
+   If not idempotent, restore from checkpoint and replay from last success key.
+
+--------------------------------------------------------------------------------
+SECTION 46: DATA SECURITY, PII, COMPLIANCE (GDPR / DPDP / PCI / RBI)
+--------------------------------------------------------------------------------
+Core rules:
+- PII must be tokenized / hashed / masked at rest.
+- Column-level encryption for PAN, Aadhaar, phone.
+- Row-level security (multi-tenant, branch-level).
+- Access via views — apps never touch raw PII tables.
+- Audit logs (who, when, what, from where) — mandatory.
+
+Techniques:
+- Hashing (SHA-256) for join-able PII (PAN_hash).
+- Format-preserving encryption (FPE) for card PAN.
+- Dynamic data masking (DDM) — SQL Server/Oracle native; Postgres via views.
+- Tokenization service for PAN/Aadhaar.
+
+Interview Q: "How do you mask account numbers in a report for external users?"
+A: CREATE VIEW v_ext AS
+   SELECT acct_id, 'XXXX' || RIGHT(acct_no, 4) AS masked_acct_no, balance
+   FROM account WHERE status = 'ACTIVE';  -- grant SELECT only on view.
+
+================================================================================
+PART IV — BANKING DOMAIN DEEP DIVE
+================================================================================
+
+A. MONEY & CURRENCY HANDLING
+- Always DECIMAL(19,4) for balances; DECIMAL(19,8) for FX.
+- Never FLOAT for money.
+- Multi-currency: store (amount, currency_code, fx_rate, base_amount, base_currency).
+- Rounding rules: HALF_UP for financial; document per regulator.
+- Banker's rounding (HALF_EVEN) used in some risk calculations.
+
+B. DATE/TIME IN BANKING
+- Value Date (transaction effective) vs Posting Date (when posted to ledger).
+- Use TIMESTAMP WITH TIME ZONE; store in UTC, display in local.
+- Business-day calendar (skip weekends/holidays) — build a dim_date with flags.
+- EOD / BOD batch boundaries — most reporting keyed to these.
+
+C. AUDIT & SOFT DELETE
+- Every table has created_by, created_at, updated_by, updated_at.
+- Deleting = UPDATE deleted_at = CURRENT_TIMESTAMP (soft delete).
+- Audit log table (immutable append) captures old/new values.
+- Regulatory requirement: retain 7–8 years (RBI) or per jurisdiction.
+
+D. DATA VAULT (MODERN MODELING — USEFUL FOR INTERVIEWS)
+- Hubs: business keys (Customer Hub, Account Hub).
+- Links: relationships between hubs (Customer_Account_Link).
+- Satellites: attributes + history (name, address, balance).
+- Benefits: audit-friendly, insert-only, resilient to source changes.
+- Drawback: many joins for queries — layer Data Marts on top.
+
+E. BATCH vs STREAMING IN BANKING
+- Batch: EOD processing, regulatory reports, reconciliation (T+1).
+- Streaming: fraud detection, real-time payments (UPI/IMPS), alerts.
+- Hybrid: Kafka → S3 → Snowflake/BigQuery for near-real-time reporting.
+
+F. TYPICAL BANKING DATA PIPELINE
+OLTP (Core Banking) → CDC (Debezium) → Kafka → Staging (S3/HDFS) → DWH
+(Snowflake/Redshift/Postgres) → Data Marts → BI (Power BI/Tableau) / Regulatory
+reports (AML, Basel, IFRS 9).
+
+G. COMMON BANKING SYSTEMS YOU'LL BE ASKED ABOUT
+- Core Banking: Finacle, T24, FLEXCUBE.
+- Payments: SWIFT (MT103/MT202), ISO20022, UPI, NEFT/RTGS/IMPS (India).
+- Risk: Moody's, SAS Risk, FICO.
+- AML/KYC: Actimize, Fircosoft, Norkom.
+- GL (General Ledger): SAP, Oracle GL, PeopleSoft.
+
+================================================================================
+PART V — 100+ BANKING INTERVIEW QUESTIONS (WITH SHORT ANSWERS)
+================================================================================
+
+=== CATEGORY 1: SQL THEORY ===
+1. DDL vs DML vs DCL vs TCL vs DQL? — Structure / Data / Access / Transaction /
+   Query. (See Section 2.)
+2. Primary key vs unique key? — PK: NOT NULL, one per table. Unique: allows one
+   NULL (DBMS-dep), multiple allowed.
+3. DELETE vs TRUNCATE vs DROP? — Row-level DML / fast all-row DDL / structure
+   removal. (Section 44.)
+4. CHAR vs VARCHAR vs TEXT? — Fixed / variable (limited) / variable (large).
+5. WHERE vs HAVING? — Row filter pre-group vs group filter post-group.
+6. UNION vs UNION ALL? — Dedup vs keep duplicates (faster). (Section 18.)
+7. EXISTS vs IN? — Semi-join, short-circuit vs list comparison (NULL trap in
+   NOT IN). (Section 20.)
+8. Correlated vs non-correlated subquery? — Depends on outer row vs standalone.
+9. View vs materialized view? — Virtual query vs physically stored. (Section 21.)
+10. Clustered vs non-clustered index? — Physical ordering vs separate structure
+    with pointers.
+11. Composite index leftmost prefix? — Index (a,b,c) helps (a), (a,b), (a,b,c).
+12. Covering index? — Index includes all needed columns → no table lookup.
+13. What is ACID? — Atomicity, Consistency, Isolation, Durability. (Section 25.)
+14. Isolation levels & anomalies? — 4 levels, 3 anomalies. (Section 26.)
+15. Transaction vs savepoint? — Full vs partial rollback point. (Section 27.)
+16. Stored procedure vs function? — Returns value / runs actions. (Section 33.)
+17. Trigger use cases & risks? — Audit, cascade — but hidden logic/latency.
+    (Section 34.)
+18. What is a cursor & why avoid? — Row-by-row iterator; slow — prefer set-based.
+19. Normalization forms 1NF/2NF/3NF/BCNF? — See Section 14.
+20. Denormalization — when? — Reporting performance, pre-joined marts.
+
+=== CATEGORY 2: WINDOW FUNCTIONS ===
+21. ROW_NUMBER vs RANK vs DENSE_RANK? — 1,2,3,4 / 1,2,2,4 / 1,2,2,3.
+    (Section 28.)
+22. LAG vs LEAD? — Previous vs next row in window.
+23. Running total SQL? — SUM(x) OVER (ORDER BY ts).
+24. Latest row per group? — ROW_NUMBER PARTITION + rn=1.
+25. Top-N per group? — RANK ≤ N pattern. (Section 30.)
+26. Moving average? — AVG OVER (... ROWS BETWEEN 6 PRECEDING AND CURRENT ROW).
+27. Cumulative percentage? — SUM(SUM) OVER (ORDER BY ...) / total.
+28. Gaps & islands? — Date - ROW_NUMBER trick. (Section 30.)
+29. PARTITION BY vs GROUP BY? — Partition keeps rows; GROUP BY collapses.
+30. Can window functions be in WHERE? — No (evaluated after WHERE). Use CTE.
+
+=== CATEGORY 3: JOINS & SETS ===
+31. INNER vs LEFT vs FULL vs CROSS? — See Section 17.
+32. Self join use case? — Hierarchy (employee-manager). (Section 34 alt.)
+33. Find rows in A but not B? — LEFT JOIN ... WHERE B.id IS NULL, or EXCEPT.
+34. Duplicate rows from join? — Many-to-many or missing filter; add DISTINCT or
+    fix join key.
+35. Anti-join patterns? — LEFT-JOIN IS NULL / NOT EXISTS / NOT IN (with NULL
+    caution).
+36. Semi-join? — EXISTS — returns rows from A where match exists in B.
+37. What is a Cartesian product? — CROSS JOIN — n×m rows. (Section 15.)
+38. INTERSECT vs INNER JOIN? — INTERSECT on full row equality; INNER JOIN on
+    selected keys.
+39. UNION with ORDER BY? — Wrap in outer query, ORDER BY applies to whole result.
+40. Joining 5+ tables — how to tune? — Start with most selective, index join
+    keys, filter early, EXPLAIN.
+
+=== CATEGORY 4: BANKING DATA MODELING ===
+41. Star vs Snowflake? — Denormalized dims vs normalized dims. (Section 42.)
+42. Fact vs dimension? — Measurements vs descriptors. (Section 43.)
+43. What are SCD Types 1/2/3? — Overwrite / history-rows / previous-column.
+    (Section 41.)
+44. Surrogate key benefits? — Stable, small, join-fast, hides business key.
+    (Section 15.)
+45. Degenerate dimension? — Dimension key in fact, no separate table. (Section 43.)
+46. Grain of fact table? — Lowest level of event. Must be declared.
+47. Additive vs semi-additive fact? — Sum across all dims vs some (balance is
+    semi-additive — can't sum across time).
+48. What is a bridge table? — Resolves many-to-many (customer ↔ account).
+49. What is Data Vault? — Hub/Link/Satellite; insert-only, audit-friendly.
+    (Section D.)
+50. Conformed dimension? — Shared across marts (DIM_DATE, DIM_CUSTOMER).
+
+=== CATEGORY 5: OPTIMIZATION ===
+51. Query slow — first step? — EXPLAIN ANALYZE. (Section 23.)
+52. Missing index detection? — Look for Seq Scan, high cost, seq_tuples_read.
+53. Why isn't my index used? — Function on col, low selectivity, stats stale,
+    OR across unindexed cols. (Section 22.)
+54. Composite index column order? — Most selective / most filtered first (for
+    WHERE-only use); for covering, put equality cols then range.
+55. Too many indexes? — Slower writes, more disk. Drop unused (pg_stat_user_indexes).
+56. Partitioning strategies? — Range (time), list (region), hash (cust_id).
+    (Section 24.)
+57. When to materialize a view? — Heavy aggregations, heavy reads, tolerance for
+    staleness. (Section 21.)
+58. Parallel query tuning? — max_parallel_workers, min_parallel_rows.
+59. Bulk load optimization? — COPY, disable indexes/triggers, parallel load.
+    (Section 40.)
+60. Caching strategies? — Query result cache (Redis), app cache, materialized views.
+
+=== CATEGORY 6: SCENARIO / BEHAVIORAL ===
+61. "A balance is negative — how do you investigate?"
+    A: Check txn order for that account (ORDER BY txn_ts, running sum); look for
+    missing CR, duplicate DR, out-of-order posting, failed reversals.
+62. "TXN count in source = 1M, target = 999K — how do you find 1K missing?"
+    A: Anti-join (LEFT JOIN IS NULL), or EXCEPT on txn_id, or hash comparison per
+    partition.
+63. "Job failed mid-batch — how do you recover?"
+    A: Idempotency (MERGE on natural key), rerun same batch_id, verify counts,
+    reconcile.
+64. "Duplicate transactions in the ledger — how do you dedupe?"
+    A: Identify duplicates by (acct_id, amount, txn_ts) window;
+    keep MIN/MAX txn_id via ROW_NUMBER; delete others in a transaction.
+65. "Design a fraud-detection query — 5+ txns in 10 min."
+    A: Window count over RANGE INTERVAL '10' MINUTE PRECEDING. (Section 28.)
+66. "Design a top-10 customers by monthly spend query."
+    A: Aggregate by cust, month; RANK over month. (Section 28.)
+67. "Build a running balance per account."
+    A: SUM(CASE CR/DR) OVER (PARTITION BY acct_id ORDER BY ts). (Section 28.)
+68. "Find customers with no transactions in 90 days."
+    A: LEFT JOIN + WHERE t.ts IS NULL, or EXCEPT. (Section 17, 18.)
+69. "Reconcile today's settlement with core banking ledger."
+    A: Match on txn_ref + amount; report exceptions. (Section 44.)
+70. "How to give analysts access to masked data?"
+    A: Views with masking, role-based grants. (Section 46.)
+
+=== CATEGORY 7: TRANSACTIONS & CONCURRENCY ===
+71. Dirty read vs non-repeatable read vs phantom? — Uncommitted / row changed /
+    new rows.
+72. Which isolation for ledger reads? — REPEATABLE READ / SNAPSHOT for
+    consistency. (Section 26.)
+73. Deadlock — how to prevent? — Consistent lock ordering, shorter txns, retry
+    with backoff.
+74. Optimistic vs pessimistic lock? — Version-check vs row-lock. (Section 25.)
+75. Isolation for a funds transfer? — SERIALIZABLE or pessimistic locking to
+    prevent double-spend.
+76. What is a distributed transaction / 2PC? — Two-phase commit (prepare/commit);
+    slow; use saga/outbox for microservices.
+77. Idempotent POST / txns — how? — Client sends unique idempotency key; server
+    dedupes on it.
+78. MVCC — what is it? — Multi-version concurrency control; readers don't block
+    writers.
+
+=== CATEGORY 8: DATA PIPELINES & ETL ===
+79. ETL vs ELT? — Transform before load vs after (in warehouse).
+80. Batch vs streaming? — EOD batch vs real-time (Kafka). (Section E.)
+81. Idempotent load — pattern? — MERGE keyed on natural key. (Section 32, 45.)
+82. How to handle late-arriving facts? — Update/insert pattern, reprocess
+    affected partitions, use watermark columns.
+83. How to handle schema evolution? — Backward-compatible changes, nullable
+    columns, Avro/Parquet schema registry.
+84. Data quality checks? — Count, sum, null, duplicates, ranges, referential
+    integrity. (Section 44.)
+85. CDC — how does it work? — Read WAL/binlog; apply to sink. (Section 45.)
+86. How to backfill a partition? — Truncate partition, rerun job, verify count &
+    sum.
+87. Small files problem in S3/Spark? — Coalesce / compact / use Delta/Iceberg.
+
+=== CATEGORY 9: TRICK / GOTCHA ===
+88. What does `WHERE col = NULL` return? — No rows (UNKNOWN). Use IS NULL.
+89. What does `NOT IN (subquery with NULL)` return? — No rows (UNKNOWN).
+90. `COUNT(*)` vs `COUNT(col)` vs `COUNT(DISTINCT col)`? — All rows / non-NULL /
+    distinct non-NULL.
+91. Why does `SELECT 1/0` error but `SELECT 1/NULL` return NULL? — NULL
+    propagates; 0 raises divide-by-zero.
+92. Does `ORDER BY` without `LIMIT` guarantee order? — Yes, but non-deterministic
+    for ties — add a tiebreaker (PK).
+93. Why `LIMIT 10` without ORDER BY gives random rows? — Table scan order is
+    undefined.
+94. Can you use an alias in WHERE? — No (WHERE runs before SELECT); use
+    subquery or repeat expression. In some DBMS (MySQL, Postgres), ORDER BY
+    can reference alias.
+95. `TRUNCATE` can be rolled back? — In Postgres, yes (DDL transactional); in
+    MySQL/Oracle typically no.
+96. `NULL = NULL` returns? — UNKNOWN, not TRUE.
+97. `DELETE` without WHERE in a transaction — can you rollback? — Yes (unless
+    autocommit). In banking, always test with SELECT first + rollback.
+98. `ALTER TABLE DROP COLUMN` on huge table — safe? — Locks; use online DDL or
+    rename-then-drop.
+99. Does `UNION` preserve order? — No. Add ORDER BY in outer query.
+100. Why is `SELECT *` bad in production? — Extra IO, breaks on schema change,
+     prevents index-only scans.
+
+=== CATEGORY 10: BANKING REGULATORY / DOMAIN ===
+101. What is IFRS 9? — Financial instrument accounting — expected credit loss;
+     needs historical txn data — DWH heavy.
+102. What is Basel III? — Bank capital/liquidity rules; requires aggregated
+     risk data.
+103. What is AML? — Anti-Money Laundering — pattern detection on txn.
+104. KYC — data requirements? — Identity, address history (SCD2), risk rating.
+105. What is a General Ledger (GL)? — Double-entry bookkeeping — debits = credits.
+106. What is a nostro / vostro account? — Bank-to-bank settlement accounts.
+107. MT103 vs MT202 (SWIFT) — customer vs bank transfer messages.
+108. What is ISO20022? — Modern XML payment messaging standard.
+109. RBI data localization? — Payment data must be stored in India (for Indian
+     banks).
+110. PCI-DSS — what is it? — Card data protection standard; PAN never stored in
+     plaintext.
+
+================================================================================
+PART VI — CHEAT SHEETS
+================================================================================
+
+--- EXECUTION ORDER OF A QUERY ---
+FROM → JOIN → ON → WHERE → GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY →
+LIMIT/OFFSET
+(Window functions evaluated after HAVING, before SELECT projection.)
+
+--- JOIN DECISION TREE ---
+Need only matches?               → INNER JOIN
+Need all left rows + matches?    → LEFT JOIN
+Need all rows from both?         → FULL OUTER
+Need unmatched left only?        → LEFT JOIN ... WHERE right.key IS NULL
+Need all combinations?           → CROSS JOIN
+Need hierarchy / self-compare?   → SELF JOIN (two aliases)
+
+--- WINDOW FUNCTION PATTERNS ---
+Latest per group    → ROW_NUMBER OVER (PARTITION BY g ORDER BY ts DESC) → rn=1
+Running total       → SUM(x) OVER (ORDER BY ts)
+Moving avg 7d       → AVG(x) OVER (ORDER BY ts ROWS 6 PRECEDING)
+Rank/tier           → RANK/DENSE_RANK OVER (ORDER BY ...)
+Month-over-month    → LAG(x) OVER (ORDER BY month)
+% of total          → x / SUM(x) OVER ()
+Cumulative %        → SUM(x) OVER (ORDER BY x ROWS UNBOUNDED PRECEDING) / SUM(x) OVER ()
+Top N per group     → RANK ≤ N
+Gaps & islands      → date - row_number() group
+
+--- COMMON BANKING QUERIES ---
+Daily net flow per account:
+SELECT acct_id, DATE(txn_ts),
+       SUM(CASE WHEN txn_type='CR' THEN amount ELSE -amount END) net
+FROM txn GROUP BY 1,2;
+
+Top 10 depositors (current month):
+SELECT cust_id, SUM(amount) FROM txn t JOIN account a USING(acct_id)
+WHERE txn_type='CR' AND txn_ts >= DATE_TRUNC('month',CURRENT_DATE)
+GROUP BY cust_id ORDER BY 2 DESC LIMIT 10;
+
+Customers with multiple accounts:
+SELECT cust_id, COUNT(*) FROM account GROUP BY cust_id HAVING COUNT(*) > 1;
+
+--- INDEX CHEAT SHEET ---
+Index ON     | Supports
+(a)          | a
+(a, b)       | a, (a,b)
+(a, b, c)    | a, (a,b), (a,b,c)
+(a DESC)     | ORDER BY a DESC
+Partial      | filtered subsets (WHERE status='ACTIVE')
+Covering     | SELECT cols all in index
+
+--- KEY GOTCHAS TABLE ---
+Situation                                | Correct Pattern
+Check for NULL                           | IS NULL / IS NOT NULL
+Safe subquery check                      | EXISTS / NOT EXISTS (not NOT IN with NULL)
+Find duplicates                          | GROUP BY key HAVING COUNT(*)>1
+Latest row per group                      | ROW_NUMBER = 1 (not MAX+JOIN unless keyed)
+Avoid divide-by-zero                     | / NULLIF(x,0)
+Date range on indexed col                | >= '2024-01-01' AND < '2025-01-01'
+Idempotent load                          | MERGE / ON CONFLICT on natural key
+Recover after mid-batch fail             | rerun same batch_id (idempotency)
+
+================================================================================
+END OF HANDBOOK
+Coverage: 46 core SQL topics + banking domain deep dive + 110 interview Q&A +
+cheat sheets. Optimized for banking data engineer interviews.
+================================================================================
