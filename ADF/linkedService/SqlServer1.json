@@ -7,7 +7,7 @@
 			"server": "SubbuAP08",
 			"database": "AdventureWorks2019",
 			"encrypt": "mandatory",
-			"trustServerCertificate": false,
+			"trustServerCertificate": true,
 			"authenticationType": "Windows",
 			"userName": "subbuap08\\ram",
 			"password": {
@@ -16,7 +16,8 @@
 					"referenceName": "AzureKeyVault1",
 					"type": "LinkedServiceReference"
 				},
-				"secretName": "sqlserveronprem123"
+				"secretName": "sqlserveronprem123",
+				"secretVersion": "d2f77956daca479286f1b715ca40ae10"
 			}
 		},
 		"connectVia": {
