@@ -1,0 +1,24 @@
+{
+	"name": "SQLtocreateforeachfileConnection",
+	"properties": {
+		"linkedServiceName": {
+			"referenceName": "SqlServer1",
+			"type": "LinkedServiceReference"
+		},
+		"parameters": {
+			"DestinationTblName": {
+				"type": "string"
+			}
+		},
+		"annotations": [],
+		"type": "SqlServerTable",
+		"schema": [],
+		"typeProperties": {
+			"schema": "dbo",
+			"table": {
+				"value": "@dataset().DestinationTblName",
+				"type": "Expression"
+			}
+		}
+	}
+}
